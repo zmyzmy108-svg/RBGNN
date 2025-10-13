@@ -1,0 +1,281 @@
+# models/RSCR.py
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch_geometric.nn import GCNConv, global_mean_pool
+from torch_geometric.utils import to_dense_adj, dense_to_sparse
+import numpy as np
+
+from .Attention import MultiHeadAttentionGate
+
+class RSCRNet(nn.Module):
+    """
+    R-SCR 网络（batch-safe），返回 (logits, L_C) 在 training 状态下；
+    在 eval 状态下上层 wrapper 会只取 logits。
+    """
+    def __init__(self, input_dim, hidden_dim, num_classes, model_args):
+        super(RSCRNet, self).__init__()
+        self.input_dim = input_dim
+        self.hidden_dim = hidden_dim
+        self.num_classes = num_classes
+
+        # hyperparams
+        self.tau = getattr(model_args, 'tau', 0.5)
+        self.M = getattr(model_args, 'M', 4)
+        self.nu = getattr(model_args, 'nu', 3.0)
+        self.theta = getattr(model_args, 'theta', 0.5)
+        self.p_m = getattr(model_args, 'p_m', 0.8)
+        self.mh_beta = getattr(model_args, 'mh_beta', 1.0)
+        self.num_heads = getattr(model_args, 'num_heads', 4)
+        self.contrast_weight = getattr(model_args, 'contrast_weight', 0.5)
+
+        # initial projection from input_dim -> hidden_dim (so x can be used by GNNs consistently)
+        self.input_proj = nn.Identity() if input_dim == hidden_dim else nn.Linear(input_dim, hidden_dim)
+
+        # backbone used for encoding views (we use hidden_dim -> hidden_dim)
+        self.view_gnn = nn.ModuleList([
+            GCNConv(hidden_dim, hidden_dim),
+            GCNConv(hidden_dim, hidden_dim)
+        ])
+
+        # final GNN after MHAG (also hidden_dim -> hidden_dim)
+        self.final_gnn = nn.ModuleList([
+            GCNConv(hidden_dim, hidden_dim),
+            GCNConv(hidden_dim, hidden_dim)
+        ])
+
+        # discriminator for node-graph contrast
+        self.discriminator = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, 1),
+            nn.Sigmoid()
+        )
+
+        # projections to ensure x/h dims match MHAG expectations
+        self.x_proj = nn.Identity() if input_dim == hidden_dim else nn.Linear(input_dim, hidden_dim)
+        self.h_proj = nn.Identity()  # h already hidden_dim
+
+        # MHAG
+        self.mhag = MultiHeadAttentionGate(hidden_dim, num_heads=self.num_heads, beta=self.mh_beta, theta=self.theta)
+
+        # safety projection if mhag output dim mismatches hidden_dim (shouldn't happen)
+        self.mhag_out_proj = nn.Identity()
+
+        # classifier
+        self.classifier = nn.Linear(hidden_dim, num_classes)
+
+    def _get_offsets(self, batch):
+        num_graphs = int(batch.max().item()) + 1
+        sizes = torch.bincount(batch, minlength=num_graphs)
+        offsets = torch.cumsum(torch.cat([torch.tensor([0], device=batch.device, dtype=torch.long), sizes]), dim=0)
+        return offsets, sizes
+
+    def structure_refinement(self, edge_index, x, batch):
+        """Per-graph structure refinement -> return global edge_index_star"""
+        adj_dense = to_dense_adj(edge_index, batch)  # [num_graphs, Nmax, Nmax]
+        offsets, sizes = self._get_offsets(batch)
+        edge_star_list = []
+        node_offset = 0
+        for g in range(sizes.size(0)):
+            g_N = int(sizes[g].item())
+            if g_N <= 0:
+                continue
+            g_x = x[node_offset: node_offset + g_N]
+            xi_norm = g_x / (g_x.norm(dim=1, keepdim=True) + 1e-8)
+            g_sim = xi_norm @ xi_norm.t()
+            g_adj_star = torch.where(g_sim >= self.tau, torch.ones_like(g_sim), g_sim)
+            g_adj_bin = (g_adj_star > 0).float()
+            g_edge_local, _ = dense_to_sparse(g_adj_bin)
+            if g_edge_local.numel() > 0:
+                g_edge_global = g_edge_local.clone()
+                g_edge_global[0] += node_offset
+                g_edge_global[1] += node_offset
+                edge_star_list.append(g_edge_global)
+            node_offset += g_N
+        if len(edge_star_list) == 0:
+            return edge_index
+        edge_index_star = torch.cat(edge_star_list, dim=1)
+        return edge_index_star
+
+    def compute_node_confidence_t(self, h, batch):
+        offsets, sizes = self._get_offsets(batch)
+        c_list = []
+        node_offset = 0
+        for g in range(sizes.size(0)):
+            g_N = int(sizes[g].item())
+            if g_N <= 0:
+                continue
+            g_h = h[node_offset: node_offset + g_N]
+            g_mean = g_h.mean(dim=0, keepdim=True)
+            if g_mean.norm() < 1e-8:
+                g_mean = g_mean + 1e-8
+            g_mean = g_mean / (g_mean.norm() + 1e-8)
+            d = F.cosine_similarity(g_h, g_mean.repeat(g_N, 1), dim=1)  # g_N
+            t_pdf = (1.0 + (d ** 2) / self.nu) ** (-(self.nu + 1.0) / 2.0)
+            g_c = t_pdf / (t_pdf.sum() + 1e-8)
+            c_list.append(g_c.unsqueeze(1))
+            node_offset += g_N
+        if len(c_list) == 0:
+            return torch.zeros((h.size(0), 1), device=h.device)
+        c = torch.cat(c_list, dim=0)
+        return c
+
+    def candidate_edge_recovery(self, edge_index_star, c, batch):
+        """Per-graph recovery: return list of global edge_index (M views per graph)"""
+        adj_dense = to_dense_adj(edge_index_star, batch)  # [num_graphs, Nmax, Nmax]
+        offsets, sizes = self._get_offsets(batch)
+        view_list = []
+        node_offset = 0
+        for g in range(sizes.size(0)):
+            g_N = int(sizes[g].item())
+            if g_N <= 0:
+                continue
+            g_adj = adj_dense[g, :g_N, :g_N].float()
+            g_c = c[node_offset: node_offset + g_N].view(-1)
+            candidate_mask = (g_adj > 0).float()
+            c_max = g_c.max()
+            c_mean = g_c.mean()
+            denom = (c_max - c_mean) + 1e-8
+            c_ij = g_c.unsqueeze(0) + g_c.unsqueeze(1)
+            temp_p = ((c_max - c_ij) / denom) * self.theta
+            p_ij = torch.clamp(torch.min(temp_p, torch.full_like(temp_p, self.p_m)), 0.0, 1.0)
+            for m in range(self.M):
+                bern = torch.bernoulli(p_ij * candidate_mask)
+                A_P_m = g_adj + bern * candidate_mask
+                A_P_m = (A_P_m + A_P_m.t()) / 2.0
+                A_P_m = torch.where(A_P_m >= 0.5, torch.ones_like(A_P_m), torch.zeros_like(A_P_m))
+                edge_view_local, _ = dense_to_sparse(A_P_m)
+                if edge_view_local.numel() > 0:
+                    edge_view_global = edge_view_local.clone()
+                    edge_view_global[0] += node_offset
+                    edge_view_global[1] += node_offset
+                    view_list.append(edge_view_global)
+                else:
+                    view_list.append(torch.empty((2, 0), dtype=torch.long, device=edge_index_star.device))
+            node_offset += g_N
+        if len(view_list) == 0:
+            return [edge_index_star]
+        return view_list
+
+    def gnn_encode(self, edge_views, x_hidden, batch):
+        """Encode each view using view_gnn (x_hidden already projected to hidden_dim)"""
+        h_list, s_list = [], []
+        for edge_view in edge_views:
+            if edge_view is None or edge_view.numel() == 0:
+                h_v = x_hidden.clone()
+                for layer in self.view_gnn:
+                    try:
+                        h_v = F.relu(layer(h_v, edge_view))
+                    except Exception:
+                        h_v = F.relu(h_v)
+                s_v = global_mean_pool(h_v, batch)
+            else:
+                h_v = x_hidden.clone()
+                for layer in self.view_gnn:
+                    h_v = F.relu(layer(h_v, edge_view))
+                s_v = global_mean_pool(h_v, batch)
+            h_list.append(h_v)
+            s_list.append(s_v)
+        return h_list, s_list
+
+    def contrastive_learning(self, h_list, s_list, c, batch):
+        if len(h_list) == 0:
+            return torch.tensor(0.0, device=c.device)
+        N_total = h_list[0].size(0)
+        M = len(h_list)
+        offsets, sizes = self._get_offsets(batch)
+        node_offset = 0
+        low_conf_idx_list = []
+        for g in range(sizes.size(0)):
+            g_N = int(sizes[g].item())
+            if g_N <= 0:
+                continue
+            g_c = c[node_offset: node_offset + g_N].view(-1)
+            k = max(1, g_N // 4) if g_N > 1 else 0
+            if k > 0:
+                sorted_idx = torch.argsort(g_c)
+                take = min(k, sorted_idx.numel())
+                low_local = sorted_idx[:take] + node_offset
+                low_conf_idx_list.append(low_local)
+            node_offset += g_N
+        if len(low_conf_idx_list) == 0:
+            return torch.tensor(0.0, device=c.device)
+        low_conf_idx = torch.cat(low_conf_idx_list)
+        loss = torch.tensor(0.0, device=c.device)
+        for m in range(M):
+            h_m = h_list[m]
+            s_graph = s_list[m]
+            s_m = s_graph[batch]
+            pos_sim = self.discriminator(torch.cat([h_m, s_m], dim=1)).squeeze()
+            neg_h = h_m.clone()
+            num_neg = min(low_conf_idx.numel(), max(1, N_total // 4))
+            if num_neg > 0:
+                perm = torch.randperm(low_conf_idx.numel(), device=low_conf_idx.device)
+                sel = low_conf_idx[perm[:num_neg]]
+                replace_mask = (torch.rand(N_total, device=c.device) < 0.5)
+                replace_idx = torch.nonzero(replace_mask, as_tuple=False).view(-1)
+                if replace_idx.numel() > 0:
+                    rand_neg_idx = sel[torch.randint(0, sel.numel(), (replace_idx.numel(),), device=c.device)]
+                    neg_h[replace_idx] = h_m[rand_neg_idx]
+            neg_sim = self.discriminator(torch.cat([neg_h, s_m], dim=1)).squeeze()
+            ce_pos = -torch.log(pos_sim + 1e-8)
+            ce_neg = -torch.log(1.0 - neg_sim + 1e-8)
+            loss = loss + (ce_pos + ce_neg).mean()
+        L_C = loss / (2.0 * M)
+        return L_C
+
+    def forward(self, data):
+        edge_index = data.edge_index
+        x = data.x
+        batch = data.batch
+
+        # project input features to hidden_dim
+        x_hidden = self.input_proj(x) if not isinstance(self.input_proj, nn.Identity) else x
+        if x_hidden.size(1) != self.hidden_dim:
+            # safety
+            x_hidden = x_hidden.reshape(x_hidden.size(0), -1)[:, :self.hidden_dim]
+
+        # 1. structure refinement
+        edge_index_star = self.structure_refinement(edge_index, x_hidden, batch)
+
+        # 2. compute node confidence using x_hidden
+        c = self.compute_node_confidence_t(x_hidden, batch)  # (N,1)
+
+        # 3. candidate recovery views (global edge_index list)
+        edge_views = self.candidate_edge_recovery(edge_index_star, c, batch)
+
+        # 4. GNN encode for each view (use x_hidden)
+        h_list, s_list = self.gnn_encode(edge_views, x_hidden, batch)
+
+        # 5. aggregate node embeddings across views
+        if len(h_list) > 0:
+            h = torch.stack(h_list, dim=0).mean(dim=0)  # (N, hidden_dim)
+        else:
+            h = x_hidden.clone()
+
+        # 6. contrastive loss
+        L_C = self.contrastive_learning(h_list, s_list, c, batch)
+
+        # 7. project x and h to MHAG dims (both already hidden_dim)
+        x_proj = self.x_proj(x) if not isinstance(self.x_proj, nn.Identity) else x_hidden
+        h_proj = self.h_proj(h) if not isinstance(self.h_proj, nn.Identity) else h
+
+        # 8. MHAG fusion
+        refined_x = self.mhag(x_proj, h_proj, batch)  # expected (N, hidden_dim)
+
+        # ensure refined_x has correct dim
+        if refined_x.size(1) != self.hidden_dim:
+            # fallback projection (safe)
+            if isinstance(self.mhag_out_proj, nn.Identity):
+                self.mhag_out_proj = nn.Linear(refined_x.size(1), self.hidden_dim).to(refined_x.device)
+            refined_x = self.mhag_out_proj(refined_x)
+
+        # 9. final GNN + pooling + classifier
+        z = refined_x
+        for layer in self.final_gnn:
+            z = F.relu(layer(z, edge_index_star))
+        graph_emb = global_mean_pool(z, batch)
+        logits = self.classifier(graph_emb)
+
+        return logits, L_C
