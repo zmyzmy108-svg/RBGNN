@@ -6,7 +6,7 @@ from torch_geometric.nn import GCNConv, global_mean_pool
 from torch_geometric.utils import to_dense_adj, dense_to_sparse
 import numpy as np
 
-from .Attention import MultiHeadAttentionGate
+from models.Attention import MultiHeadAttentionGate
 
 class RSCRNet(nn.Module):
     """
@@ -72,8 +72,11 @@ class RSCRNet(nn.Module):
         return offsets, sizes
 
     def structure_refinement(self, edge_index, x, batch):
-        """Per-graph structure refinement -> return global edge_index_star"""
-        adj_dense = to_dense_adj(edge_index, batch)  # [num_graphs, Nmax, Nmax]
+        """Per-graph structure refinement (union with original), return global edge_index_star.
+        - Compute cosine similarity over normalized x; keep edges where sim >= tau
+        - Union with original adjacency within graph; symmetrize; remove self-loops; binarize
+        """
+        adj_dense_org = to_dense_adj(edge_index, batch)  # [G, Nmax, Nmax]
         offsets, sizes = self._get_offsets(batch)
         edge_star_list = []
         node_offset = 0
@@ -82,11 +85,20 @@ class RSCRNet(nn.Module):
             if g_N <= 0:
                 continue
             g_x = x[node_offset: node_offset + g_N]
+            # cosine similarity thresholding
             xi_norm = g_x / (g_x.norm(dim=1, keepdim=True) + 1e-8)
-            g_sim = xi_norm @ xi_norm.t()
-            g_adj_star = torch.where(g_sim >= self.tau, torch.ones_like(g_sim), g_sim)
-            g_adj_bin = (g_adj_star > 0).float()
-            g_edge_local, _ = dense_to_sparse(g_adj_bin)
+            g_sim = xi_norm @ xi_norm.t()  # (gN,gN)
+            sim_mask = (g_sim >= self.tau).float()
+
+            # union with original adjacency
+            g_adj_org = adj_dense_org[g, :g_N, :g_N].float()
+            g_adj = torch.clamp(g_adj_org + sim_mask, 0.0, 1.0)
+
+            # symmetrize and remove self-loops
+            g_adj = torch.where(((g_adj + g_adj.t()) / 2.0) >= 0.5, torch.ones_like(g_adj), torch.zeros_like(g_adj))
+            g_adj.fill_diagonal_(0.0)
+
+            g_edge_local, _ = dense_to_sparse(g_adj)
             if g_edge_local.numel() > 0:
                 g_edge_global = g_edge_local.clone()
                 g_edge_global[0] += node_offset
@@ -98,34 +110,46 @@ class RSCRNet(nn.Module):
         edge_index_star = torch.cat(edge_star_list, dim=1)
         return edge_index_star
 
-    def compute_node_confidence_t(self, h, batch):
+    def compute_node_confidence_t(self, x, batch, metric: str = "euclidean"):
+        """Student-t radial kernel confidence per graph (sum to 1 within graph).
+        x: (N, D) suggested x_hidden
+        metric: 'euclidean' or 'cosine' (cosine distance)
+        returns c: (N,1)
+        """
+        eps = 1e-8
+        device = x.device
         offsets, sizes = self._get_offsets(batch)
         c_list = []
         node_offset = 0
+        nu = float(self.nu)
         for g in range(sizes.size(0)):
             g_N = int(sizes[g].item())
             if g_N <= 0:
                 continue
-            g_h = h[node_offset: node_offset + g_N]
-            g_mean = g_h.mean(dim=0, keepdim=True)
-            if g_mean.norm() < 1e-8:
-                g_mean = g_mean + 1e-8
-            g_mean = g_mean / (g_mean.norm() + 1e-8)
-            d = F.cosine_similarity(g_h, g_mean.repeat(g_N, 1), dim=1)  # g_N
-            t_pdf = (1.0 + (d ** 2) / self.nu) ** (-(self.nu + 1.0) / 2.0)
-            g_c = t_pdf / (t_pdf.sum() + 1e-8)
-            c_list.append(g_c.unsqueeze(1))
+            g_x = x[node_offset: node_offset + g_N]
+            mu = g_x.mean(dim=0, keepdim=True)
+            if metric == "euclidean":
+                r2 = (g_x - mu).pow(2).sum(dim=1)
+            elif metric == "cosine":
+                g_x_n = F.normalize(g_x, dim=1)
+                mu_n = F.normalize(mu, dim=1)
+                cos_sim = (g_x_n * mu_n).sum(dim=1).clamp(-1.0 + eps, 1.0 - eps)
+                r2 = 1.0 - cos_sim
+            else:
+                raise ValueError(f"Unknown metric: {metric}")
+            w = (1.0 + r2 / nu).pow(-(nu + 1.0) / 2.0)
+            c_g = (w / (w.sum() + eps)).unsqueeze(1)
+            c_list.append(c_g)
             node_offset += g_N
-        if len(c_list) == 0:
-            return torch.zeros((h.size(0), 1), device=h.device)
-        c = torch.cat(c_list, dim=0)
-        return c
+        if not c_list:
+            return torch.zeros((x.size(0), 1), device=device)
+        return torch.cat(c_list, dim=0)
 
     def candidate_edge_recovery(self, edge_index_star, c, batch):
-        """Per-graph recovery: return list of global edge_index (M views per graph)"""
-        adj_dense = to_dense_adj(edge_index_star, batch)  # [num_graphs, Nmax, Nmax]
+        """Recovery: return a list of M global edge_index views (each view covers all graphs)."""
+        adj_dense = to_dense_adj(edge_index_star, batch)  # [G, Nmax, Nmax]
         offsets, sizes = self._get_offsets(batch)
-        view_list = []
+        edges_by_m = [[] for _ in range(self.M)]
         node_offset = 0
         for g in range(sizes.size(0)):
             g_N = int(sizes[g].item())
@@ -145,15 +169,21 @@ class RSCRNet(nn.Module):
                 A_P_m = g_adj + bern * candidate_mask
                 A_P_m = (A_P_m + A_P_m.t()) / 2.0
                 A_P_m = torch.where(A_P_m >= 0.5, torch.ones_like(A_P_m), torch.zeros_like(A_P_m))
+                A_P_m.fill_diagonal_(0.0)
                 edge_view_local, _ = dense_to_sparse(A_P_m)
                 if edge_view_local.numel() > 0:
                     edge_view_global = edge_view_local.clone()
                     edge_view_global[0] += node_offset
                     edge_view_global[1] += node_offset
-                    view_list.append(edge_view_global)
-                else:
-                    view_list.append(torch.empty((2, 0), dtype=torch.long, device=edge_index_star.device))
+                    edges_by_m[m].append(edge_view_global)
             node_offset += g_N
+        view_list = []
+        for m in range(self.M):
+            if len(edges_by_m[m]) == 0:
+                # fall back to refined structure
+                view_list.append(edge_index_star)
+            else:
+                view_list.append(torch.cat(edges_by_m[m], dim=1))
         if len(view_list) == 0:
             return [edge_index_star]
         return view_list
@@ -210,6 +240,7 @@ class RSCRNet(nn.Module):
             pos_sim = self.discriminator(torch.cat([h_m, s_m], dim=1)).squeeze()
             neg_h = h_m.clone()
             num_neg = min(low_conf_idx.numel(), max(1, N_total // 4))
+            replace_idx = torch.tensor([], dtype=torch.long, device=c.device)
             if num_neg > 0:
                 perm = torch.randperm(low_conf_idx.numel(), device=low_conf_idx.device)
                 sel = low_conf_idx[perm[:num_neg]]
@@ -220,8 +251,11 @@ class RSCRNet(nn.Module):
                     neg_h[replace_idx] = h_m[rand_neg_idx]
             neg_sim = self.discriminator(torch.cat([neg_h, s_m], dim=1)).squeeze()
             ce_pos = -torch.log(pos_sim + 1e-8)
-            ce_neg = -torch.log(1.0 - neg_sim + 1e-8)
-            loss = loss + (ce_pos + ce_neg).mean()
+            if replace_idx.numel() > 0:
+                ce_neg = -torch.log(1.0 - neg_sim[replace_idx] + 1e-8).mean()
+            else:
+                ce_neg = torch.tensor(0.0, device=c.device)
+            loss = loss + (ce_pos.mean() + ce_neg)
         L_C = loss / (2.0 * M)
         return L_C
 
@@ -239,8 +273,8 @@ class RSCRNet(nn.Module):
         # 1. structure refinement
         edge_index_star = self.structure_refinement(edge_index, x_hidden, batch)
 
-        # 2. compute node confidence using x_hidden
-        c = self.compute_node_confidence_t(x_hidden, batch)  # (N,1)
+        # 2. compute node confidence using x_hidden (Student-t kernel)
+        c = self.compute_node_confidence_t(x_hidden, batch, metric="euclidean")  # (N,1)
 
         # 3. candidate recovery views (global edge_index list)
         edge_views = self.candidate_edge_recovery(edge_index_star, c, batch)
@@ -257,8 +291,8 @@ class RSCRNet(nn.Module):
         # 6. contrastive loss
         L_C = self.contrastive_learning(h_list, s_list, c, batch)
 
-        # 7. project x and h to MHAG dims (both already hidden_dim)
-        x_proj = self.x_proj(x) if not isinstance(self.x_proj, nn.Identity) else x_hidden
+        # 7. project x and h to MHAG dims (use x_hidden to avoid duplicate projections)
+        x_proj = x_hidden
         h_proj = self.h_proj(h) if not isinstance(self.h_proj, nn.Identity) else h
 
         # 8. MHAG fusion
