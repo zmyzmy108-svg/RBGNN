@@ -5,6 +5,7 @@ import torch.nn.functional as F
 from torch_geometric.nn import GCNConv, global_mean_pool
 from torch_geometric.utils import to_dense_adj, dense_to_sparse
 import numpy as np
+import math
 
 from .Attention import MultiHeadAttentionGate
 
@@ -64,6 +65,14 @@ class RSCRNet(nn.Module):
 
         # classifier
         self.classifier = nn.Linear(hidden_dim, num_classes)
+        
+        # 特征对齐相关参数
+        self.lambda_wass = getattr(model_args, 'lambda_wass', 0.4)
+        self.eta_weight = getattr(model_args, 'eta_weight', 0.4)
+        
+        # warm-up相关参数
+        self.warmup_epochs = getattr(model_args, 'warmup_epochs', 50)
+        self.current_epoch = 0
 
     def _get_offsets(self, batch):
         num_graphs = int(batch.max().item()) + 1
@@ -225,16 +234,64 @@ class RSCRNet(nn.Module):
         L_C = loss / (2.0 * M)
         return L_C
 
-    def forward(self, data):
+    def sinkhorn_loss(self, x, y, num_iterations=3):
+        """计算Sinkhorn距离作为Wasserstein距离的近似"""
+        # 计算成本矩阵 (欧几里得距离)
+        C = torch.cdist(x, y, p=2)
+        
+        # 初始化
+        n, m = x.size(0), y.size(0)
+        u = torch.ones(n, device=x.device) / n
+        v = torch.ones(m, device=y.device) / m
+        
+        # Sinkhorn迭代
+        for _ in range(num_iterations):
+            u = 1.0 / (torch.matmul(torch.exp(-C / 0.1), v.unsqueeze(1)) + 1e-8).squeeze()
+            v = 1.0 / (torch.matmul(u.unsqueeze(0), torch.exp(-C / 0.1)) + 1e-8).squeeze()
+        
+        # 计算Wasserstein距离
+        P = u.unsqueeze(1) * torch.exp(-C / 0.1) * v.unsqueeze(0)
+        wasserstein_dist = torch.sum(P * C)
+        
+        return wasserstein_dist
+
+    def compute_alignment_loss(self, processed_rw, processed_node):
+        """计算特征对齐损失"""
+        # 确保特征维度一致
+        if processed_rw.size(1) != processed_node.size(1):
+            min_dim = min(processed_rw.size(1), processed_node.size(1))
+            processed_rw = processed_rw[:, :min_dim]
+            processed_node = processed_node[:, :min_dim]
+        
+        # 计算Wasserstein距离损失
+        L_wass = self.sinkhorn_loss(processed_rw, processed_node)
+        
+        # 计算余弦相似度损失
+        L_cos = torch.mean((1 - F.cosine_similarity(processed_rw, processed_node, dim=1)) ** 2)
+        
+        # 结合对齐损失
+        L_align = self.lambda_wass * L_wass + (1 - self.lambda_wass) * L_cos
+        
+        return L_align
+
+    def update_epoch(self, epoch):
+        """更新当前epoch，用于warm-up机制"""
+        self.current_epoch = epoch
+
+    def forward(self, data, use_updated_features=False, updated_features=None):
         edge_index = data.edge_index
         x = data.x
         batch = data.batch
 
-        # project input features to hidden_dim
-        x_hidden = self.input_proj(x) if not isinstance(self.input_proj, nn.Identity) else x
-        if x_hidden.size(1) != self.hidden_dim:
-            # safety
-            x_hidden = x_hidden.reshape(x_hidden.size(0), -1)[:, :self.hidden_dim]
+        # 如果使用更新后的特征（用于迭代训练）
+        if use_updated_features and updated_features is not None:
+            x_hidden = updated_features
+        else:
+            # project input features to hidden_dim
+            x_hidden = self.input_proj(x) if not isinstance(self.input_proj, nn.Identity) else x
+            if x_hidden.size(1) != self.hidden_dim:
+                # safety
+                x_hidden = x_hidden.reshape(x_hidden.size(0), -1)[:, :self.hidden_dim]
 
         # 1. structure refinement
         edge_index_star = self.structure_refinement(edge_index, x_hidden, batch)
@@ -271,11 +328,24 @@ class RSCRNet(nn.Module):
                 self.mhag_out_proj = nn.Linear(refined_x.size(1), self.hidden_dim).to(refined_x.device)
             refined_x = self.mhag_out_proj(refined_x)
 
-        # 9. final GNN + pooling + classifier
+        # 9. 计算特征对齐损失（在warm-up阶段后）
+        L_align = torch.tensor(0.0, device=refined_x.device)
+        if self.current_epoch > self.warmup_epochs and self.training:
+            # 假设我们有随机游走特征，这里用原始特征作为替代
+            # 在实际应用中，您需要传入真实的随机游走特征
+            processed_rw = x_hidden  # 这里应该是处理后的随机游走特征
+            processed_node = refined_x
+            L_align = self.compute_alignment_loss(processed_rw, processed_node)
+
+        # 10. final GNN + pooling + classifier
         z = refined_x
         for layer in self.final_gnn:
             z = F.relu(layer(z, edge_index_star))
         graph_emb = global_mean_pool(z, batch)
         logits = self.classifier(graph_emb)
 
-        return logits, L_C
+        # 返回更新后的特征用于下一轮迭代
+        if self.training:
+            return logits, L_C, L_align, refined_x
+        else:
+            return logits, L_C
