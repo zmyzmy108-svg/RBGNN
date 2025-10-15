@@ -10,8 +10,9 @@ from models.Attention import MultiHeadAttentionGate
 
 class RSCRNet(nn.Module):
     """
-    R-SCR 网络（batch-safe），返回 (logits, L_C) 在 training 状态下；
-    在 eval 状态下上层 wrapper 会只取 logits。
+    R-SCR 网络（batch-safe）。
+    训练/评估均返回四元组: (logits, L_C, L_align, refined_x)
+    上层在评估阶段可只取 logits。
     """
     def __init__(self, input_dim, hidden_dim, num_classes, model_args):
         super(RSCRNet, self).__init__()
@@ -23,11 +24,16 @@ class RSCRNet(nn.Module):
         self.tau = getattr(model_args, 'tau', 0.5)
         self.M = getattr(model_args, 'M', 4)
         self.nu = getattr(model_args, 'nu', 3.0)
-        self.theta = getattr(model_args, 'theta', 0.5)
+        # decouple recovery theta and MHAG theta (fallback to legacy 'theta')
+        legacy_theta = getattr(model_args, 'theta', 0.5)
+        self.theta_recovery = getattr(model_args, 'theta_recovery', legacy_theta)
+        self.theta_mhag = getattr(model_args, 'theta_mhag', legacy_theta)
         self.p_m = getattr(model_args, 'p_m', 0.8)
         self.mh_beta = getattr(model_args, 'mh_beta', 1.0)
         self.num_heads = getattr(model_args, 'num_heads', 4)
         self.contrast_weight = getattr(model_args, 'contrast_weight', 0.5)
+        # confidence metric: 'cosine' recommended for high-dimensional features
+        self.conf_metric = getattr(model_args, 'conf_metric', 'cosine')
 
         # initial projection from input_dim -> hidden_dim (so x can be used by GNNs consistently)
         self.input_proj = nn.Identity() if input_dim == hidden_dim else nn.Linear(input_dim, hidden_dim)
@@ -56,8 +62,8 @@ class RSCRNet(nn.Module):
         self.x_proj = nn.Identity() if input_dim == hidden_dim else nn.Linear(input_dim, hidden_dim)
         self.h_proj = nn.Identity()  # h already hidden_dim
 
-        # MHAG
-        self.mhag = MultiHeadAttentionGate(hidden_dim, num_heads=self.num_heads, beta=self.mh_beta, theta=self.theta)
+        # MHAG (uses decoupled theta)
+        self.mhag = MultiHeadAttentionGate(hidden_dim, num_heads=self.num_heads, beta=self.mh_beta, theta=self.theta_mhag)
 
         # safety projection if mhag output dim mismatches hidden_dim (shouldn't happen)
         self.mhag_out_proj = nn.Identity()
@@ -157,12 +163,15 @@ class RSCRNet(nn.Module):
                 continue
             g_adj = adj_dense[g, :g_N, :g_N].float()
             g_c = c[node_offset: node_offset + g_N].view(-1)
-            candidate_mask = (g_adj > 0).float()
+            # sample on non-edges within the same graph to create diverse views
+            candidate_mask = (g_adj == 0).float()
+            # avoid self-loops in candidates explicitly
+            candidate_mask.fill_diagonal_(0.0)
             c_max = g_c.max()
             c_mean = g_c.mean()
             denom = (c_max - c_mean) + 1e-8
             c_ij = g_c.unsqueeze(0) + g_c.unsqueeze(1)
-            temp_p = ((c_max - c_ij) / denom) * self.theta
+            temp_p = ((c_max - c_ij) / denom) * self.theta_recovery
             p_ij = torch.clamp(torch.min(temp_p, torch.full_like(temp_p, self.p_m)), 0.0, 1.0)
             for m in range(self.M):
                 bern = torch.bernoulli(p_ij * candidate_mask)
@@ -274,7 +283,7 @@ class RSCRNet(nn.Module):
         edge_index_star = self.structure_refinement(edge_index, x_hidden, batch)
 
         # 2. compute node confidence using x_hidden (Student-t kernel)
-        c = self.compute_node_confidence_t(x_hidden, batch, metric="euclidean")  # (N,1)
+        c = self.compute_node_confidence_t(x_hidden, batch, metric=self.conf_metric)  # (N,1)
 
         # 3. candidate recovery views (global edge_index list)
         edge_views = self.candidate_edge_recovery(edge_index_star, c, batch)
@@ -295,6 +304,11 @@ class RSCRNet(nn.Module):
         x_proj = x_hidden
         h_proj = self.h_proj(h) if not isinstance(self.h_proj, nn.Identity) else h
 
+        # 7.1 compute simple cosine alignment loss between x_proj and h_proj
+        x_n = F.normalize(x_proj, dim=1)
+        h_n = F.normalize(h_proj, dim=1)
+        L_align = torch.mean((1.0 - (x_n * h_n).sum(dim=1)) ** 2)
+
         # 8. MHAG fusion
         refined_x = self.mhag(x_proj, h_proj, batch)  # expected (N, hidden_dim)
 
@@ -312,4 +326,4 @@ class RSCRNet(nn.Module):
         graph_emb = global_mean_pool(z, batch)
         logits = self.classifier(graph_emb)
 
-        return logits, L_C
+        return logits, L_C, L_align, refined_x
