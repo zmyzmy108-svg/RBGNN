@@ -184,7 +184,10 @@ def train():
                                 data_split_ratio=args.data_split_ratio, seed=args.seed)
 
     model = GNNNets(dataset.num_features, hidden_dim, gnn_output_dim, args).to(args.device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    
+    # Add learning rate scheduler
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
 
     # 损失函数权重
     contrast_weight = args.contrast_weight
@@ -289,6 +292,9 @@ def train():
             pbar.set_description(f'Epoch {epoch+1}/{args.epochs} [Warm-up] Loss: {avg_loss:.4f}')
         else:
             pbar.set_description(f'Epoch {epoch+1}/{args.epochs} Loss: {avg_loss:.4f} (CE: {avg_ce:.4f}, C: {avg_contrast:.4f}, A: {avg_align:.4f})')
+        
+        # Update learning rate
+        scheduler.step()
 
         # 每50轮验证一次
         if epoch % 50 == 0 and epoch > 0:
@@ -370,13 +376,13 @@ def main():
     parser.add_argument('--dataset', type=str, default="MUTAG")
     parser.add_argument('--dataset_dir', type=str, default="./datasets")
     parser.add_argument('--model_name', type=str, default="RSCR", choices=['RSCR', 'GIN'])
-    parser.add_argument('--epochs', type=int, default=150)
-    parser.add_argument('--hidden_dim', type=int, default=64)
-    parser.add_argument('--lr', type=float, default=0.001)
+    parser.add_argument('--epochs', type=int, default=300)  # Increased from 150
+    parser.add_argument('--hidden_dim', type=int, default=96)  # Changed to 96 for better divisibility
+    parser.add_argument('--lr', type=float, default=0.0005)  # Reduced from 0.001
     parser.add_argument('--batch_size', type=int, default=64)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--device', type=str, default="cuda:0")
-    parser.add_argument('--dropout', type=float, default=0.2)
+    parser.add_argument('--dropout', type=float, default=0.3)  # Increased from 0.2
     parser.add_argument('--num_layers', type=int, default=3)
     parser.add_argument('--data_split_ratio', nargs='+', type=float, default=[0.6,0.2,0.2])
 
@@ -392,24 +398,25 @@ def main():
     parser.add_argument('--perturb_ratio', type=float, default=0.1, help='ratio of perturbations')
 
     # ====== R-SCR 超参 ======
-    parser.add_argument('--tau', type=float, default=0.5)
-    parser.add_argument('--M', type=int, default=4)
+    parser.add_argument('--tau', type=float, default=0.4)  # Reduced from 0.5
+    parser.add_argument('--M', type=int, default=8)  # Increased from 4
     parser.add_argument('--nu', type=float, default=3.0)
-    parser.add_argument('--theta', type=float, default=0.5)
+    parser.add_argument('--theta', type=float, default=0.5)  # For structure recovery
+    parser.add_argument('--theta_mhag', type=float, default=0.3)  # For MHAG gating (decoupled)
     parser.add_argument('--p_m', type=float, default=0.8)
     parser.add_argument('--mh_beta', type=float, default=1.0)
-    parser.add_argument('--num_heads', type=int, default=4)
-    parser.add_argument('--contrast_weight', type=float, default=0.5)
+    parser.add_argument('--num_heads', type=int, default=8)  # Increased from 4
+    parser.add_argument('--contrast_weight', type=float, default=1.0)  # Increased from 0.5
 
     # ====== Warm-up 和对齐参数 ======
-    parser.add_argument('--warmup_epochs', type=int, default=50)
-    parser.add_argument('--align_weight', type=float, default=0.1)
+    parser.add_argument('--warmup_epochs', type=int, default=30)  # Reduced from 50
+    parser.add_argument('--align_weight', type=float, default=0.05)  # Reduced from 0.1
     parser.add_argument('--lambda_wass', type=float, default=0.4)
     parser.add_argument('--eta_weight', type=float, default=0.4)
 
     # ====== 额外损失权重 ======
     parser.add_argument('--reg_weight', type=float, default=0.1)
-    parser.add_argument('--edge_weight', type=float, default=0.1)
+    parser.add_argument('--edge_weight', type=float, default=0.05)  # Reduced from 0.1
 
     input_args = parser.parse_args()
 
