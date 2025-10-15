@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from tqdm import tqdm
 from datetime import datetime
 import math
+from torch.optim.lr_scheduler import CosineAnnealingLR, StepLR
 
 from sklearn.metrics import roc_auc_score, precision_score, recall_score, f1_score, accuracy_score
 from models import GNNNets
@@ -57,13 +58,19 @@ def compute_alignment_loss(processed_rw, processed_node, lambda_wass=0.4):
     return L_align
 
 
-def compute_enhanced_loss(logits, labels, L_C, L_align, refined_x, original_x, 
-                         epoch, warmup_epochs, contrast_weight, align_weight, 
-                         reg_weight=0.1, edge_weight=0.1):
+def compute_enhanced_loss(logits, labels, L_C, L_align, refined_x, original_x,
+                         epoch, warmup_epochs, contrast_weight, align_weight,
+                         reg_weight=0.1, edge_weight=0.1,
+                         class_weights=None, use_focal=False, focal_gamma=2.0):
     """重新设计的损失函数，包含warm-up机制"""
 
     # 基础分类损失
-    ce_loss = F.cross_entropy(logits, labels)
+    if use_focal:
+        ce_per_sample = F.cross_entropy(logits, labels, weight=class_weights, reduction='none')
+        pt = torch.exp(-ce_per_sample)
+        ce_loss = ((1 - pt) ** focal_gamma * ce_per_sample).mean()
+    else:
+        ce_loss = F.cross_entropy(logits, labels, weight=class_weights)
 
     # Warm-up阶段：只使用分类损失
     if epoch <= warmup_epochs:
@@ -184,13 +191,31 @@ def train():
                                 data_split_ratio=args.data_split_ratio, seed=args.seed)
 
     model = GNNNets(dataset.num_features, hidden_dim, gnn_output_dim, args).to(args.device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    if args.scheduler == 'cosine':
+        scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs)
+    elif args.scheduler == 'step':
+        scheduler = StepLR(optimizer, step_size=args.step_size, gamma=args.step_gamma)
+    else:
+        scheduler = None
 
     # 损失函数权重
     contrast_weight = args.contrast_weight
     align_weight = args.align_weight
     reg_weight = args.reg_weight
     edge_weight = args.edge_weight
+
+    # Optional class weights for imbalance
+    class_weights = None
+    if args.use_class_weight:
+        # accumulate label histogram from training set
+        num_classes = gnn_output_dim
+        label_counts = torch.zeros(num_classes, dtype=torch.long)
+        for b in dataloader['train']:
+            label_counts += torch.bincount(b.y.cpu(), minlength=num_classes)
+        freq = label_counts.float().clamp(min=1.0)
+        inv_freq = 1.0 / freq
+        class_weights = (inv_freq / inv_freq.sum() * num_classes).to(args.device)
 
     pbar = tqdm(range(args.epochs), unit='epoch')
     is_noise_ckpt = "_noise_" + str(int(args.noise_percentage * 100)) if args.add_noise else ""
@@ -255,7 +280,9 @@ def train():
             loss, loss_components = compute_enhanced_loss(
                 logits, batch.y, L_C, L_align, refined_x, batch.x,
                 epoch, args.warmup_epochs, contrast_weight, align_weight,
-                reg_weight, edge_weight
+                reg_weight, edge_weight,
+                class_weights=class_weights if args.use_class_weight else None,
+                use_focal=args.use_focal, focal_gamma=args.focal_gamma
             )
 
             loss.backward()
@@ -290,6 +317,10 @@ def train():
         else:
             pbar.set_description(f'Epoch {epoch+1}/{args.epochs} Loss: {avg_loss:.4f} (CE: {avg_ce:.4f}, C: {avg_contrast:.4f}, A: {avg_align:.4f})')
 
+        # 更新学习率
+        if scheduler is not None:
+            scheduler.step()
+
         # 每50轮验证一次
         if epoch % 50 == 0 and epoch > 0:
             model.eval()
@@ -315,7 +346,9 @@ def train():
                     loss, _ = compute_enhanced_loss(
                         logits, batch.y, L_C, L_align, refined_x, batch.x,
                         epoch, args.warmup_epochs, contrast_weight, align_weight,
-                        reg_weight, edge_weight
+                        reg_weight, edge_weight,
+                        class_weights=class_weights if args.use_class_weight else None,
+                        use_focal=args.use_focal, focal_gamma=args.focal_gamma
                     )
                     val_loss += loss.item()
             val_loss /= len(dataloader['eval'])
@@ -370,13 +403,13 @@ def main():
     parser.add_argument('--dataset', type=str, default="MUTAG")
     parser.add_argument('--dataset_dir', type=str, default="./datasets")
     parser.add_argument('--model_name', type=str, default="RSCR", choices=['RSCR', 'GIN'])
-    parser.add_argument('--epochs', type=int, default=150)
-    parser.add_argument('--hidden_dim', type=int, default=64)
-    parser.add_argument('--lr', type=float, default=0.001)
+    parser.add_argument('--epochs', type=int, default=300)
+    parser.add_argument('--hidden_dim', type=int, default=128)
+    parser.add_argument('--lr', type=float, default=0.0005)
     parser.add_argument('--batch_size', type=int, default=64)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--device', type=str, default="cuda:0")
-    parser.add_argument('--dropout', type=float, default=0.2)
+    parser.add_argument('--dropout', type=float, default=0.3)
     parser.add_argument('--num_layers', type=int, default=3)
     parser.add_argument('--data_split_ratio', nargs='+', type=float, default=[0.6,0.2,0.2])
 
@@ -393,29 +426,46 @@ def main():
 
     # ====== R-SCR 超参 ======
     parser.add_argument('--tau', type=float, default=0.5)
-    parser.add_argument('--M', type=int, default=4)
+    parser.add_argument('--M', type=int, default=8)
     parser.add_argument('--nu', type=float, default=3.0)
-    parser.add_argument('--theta', type=float, default=0.5)
+    parser.add_argument('--theta', type=float, default=0.5, help='legacy: used if *theta_* not provided')
+    parser.add_argument('--theta_recovery', type=float, default=None)
+    parser.add_argument('--theta_mhag', type=float, default=None)
     parser.add_argument('--p_m', type=float, default=0.8)
     parser.add_argument('--mh_beta', type=float, default=1.0)
     parser.add_argument('--num_heads', type=int, default=4)
     parser.add_argument('--contrast_weight', type=float, default=0.5)
+    parser.add_argument('--conf_metric', type=str, default='cosine', choices=['euclidean', 'cosine'])
 
     # ====== Warm-up 和对齐参数 ======
-    parser.add_argument('--warmup_epochs', type=int, default=50)
+    parser.add_argument('--warmup_epochs', type=int, default=30)
     parser.add_argument('--align_weight', type=float, default=0.1)
     parser.add_argument('--lambda_wass', type=float, default=0.4)
     parser.add_argument('--eta_weight', type=float, default=0.4)
 
     # ====== 额外损失权重 ======
     parser.add_argument('--reg_weight', type=float, default=0.1)
-    parser.add_argument('--edge_weight', type=float, default=0.1)
+    parser.add_argument('--edge_weight', type=float, default=0.05)
+    parser.add_argument('--use_class_weight', action='store_true')
+    parser.add_argument('--use_focal', action='store_true')
+    parser.add_argument('--focal_gamma', type=float, default=2.0)
+
+    # ====== 优化器与调度器 ======
+    parser.add_argument('--weight_decay', type=float, default=1e-4)
+    parser.add_argument('--scheduler', type=str, default='cosine', choices=['none', 'cosine', 'step'])
+    parser.add_argument('--step_size', type=int, default=50)
+    parser.add_argument('--step_gamma', type=float, default=0.5)
 
     input_args = parser.parse_args()
 
     # ====== 全局 args 赋值 ======
     for k, v in vars(input_args).items():
         setattr(args, k, v)
+    # fill decoupled thetas from legacy if needed
+    if args.theta_recovery is None:
+        args.theta_recovery = args.theta
+    if args.theta_mhag is None:
+        args.theta_mhag = args.theta
 
     # checkpoint dir
     run_date = datetime.now().strftime('%Y-%m-%d_%H-%M-%S') + '_seed_' + str(args.seed)
